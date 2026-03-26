@@ -1,0 +1,182 @@
+# config.toml
+# -----------
+# LANCE — Low-overhead Attribution of Noisy Co-tenant Effects — Example Configuration
+#
+# Copy this file and adjust for your cluster.
+# Load with: Config.from_file("config.toml")
+#
+# All values shown are defaults. Only include sections you want to override.
+
+# ── Cluster identity ────────────────────────────────────────────────────────
+
+node_id      = 0             # Unique integer ID for this node in the cluster
+cluster_name = "testbed"     # Human-readable cluster label (for logging/reports)
+log_level    = "INFO"        # DEBUG | INFO | WARNING | ERROR
+
+
+# ── Collector (phase1/collector_daemon.py) ──────────────────────────────────
+
+[collector]
+
+# BPF ring buffer size in pages (must be power of 2).
+# 512 pages = 2 MB. Increase if you see drop_counter incrementing.
+ring_buffer_size_pages = 512
+
+# Hardware PMU sampling period (events between samples).
+# Lower = more accurate, higher overhead. Tune with phase0/benchmark_transport.py.
+perf_sample_period = 100000
+
+# Telemetry aggregation window in milliseconds.
+# This is the granularity of TenantWindow objects emitted to Phase 2.
+# Lower = better attribution latency; higher = smoother baselines.
+# For < 50 ms attribution latency (stretch target): use 20–30 ms.
+# For < 100 ms attribution latency (baseline target): 50 ms is fine.
+window_ms = 50
+
+# PMU counter multiplexing interval in milliseconds.
+# How often the collector rotates between PMU counter groups.
+# Should be << window_ms to ensure each counter group is sampled multiple times per window.
+pmu_multiplex_interval_ms = 10
+
+# Maximum number of concurrent tenants. Pre-allocates BPF hash map entries.
+max_tenants = 64
+
+# Ring buffer poll timeout in milliseconds.
+# Set to (window_ms - 10) for best latency / overhead trade-off.
+# Lower values reduce latency but increase CPU% from frequent wakeups.
+poll_timeout_ms = 100
+
+# /proc polling interval when BPF is unavailable (fallback mode).
+fallback_proc_interval_ms = 200
+
+# Which resource counters to enable.
+# Disable unneeded resources to reduce PMU slot pressure.
+enable_llc    = true
+enable_mem_bw = true
+enable_numa   = true
+enable_pcie   = true   # Requires uncore IIO PMU (Intel only)
+enable_ipc    = true   # Always recommended — this is the victim signal
+
+# Unix socket path where collector emits TenantWindow records.
+output_socket = "/tmp/lance_collector.sock"
+
+
+# ── Attribution engine (phase2/attribution_engine.py) ───────────────────────
+
+[attribution]
+
+# Rolling lookback window for per-tenant IPC baseline (seconds).
+# Longer = more stable baseline, slower to adapt to regime changes.
+# Shorter = faster adaptation, noisier baseline.
+ipc_baseline_window_s = 30.0
+
+# Z-score threshold below which a tenant is considered degraded.
+# 2.0 = 2 standard deviations below baseline mean.
+# Lower values detect smaller degradations but increase false positives.
+ipc_deviation_sigma = 2.0
+
+# Minimum relative IPC drop (fraction) to trigger degradation detection.
+# 0.05 = 5% drop below baseline is the minimum actionable degradation.
+min_ipc_drop_fraction = 0.05
+
+# Maximum causal lag to search in cross-correlation (milliseconds).
+# Interference from LLC pressure typically manifests within 10–50 ms.
+# Memory bandwidth exhaustion: 10–100 ms.
+# Set higher if you observe attribution latency but no fired events.
+max_lag_ms = 200.0
+
+# Lag grid resolution for cross-correlation search (milliseconds).
+# Coarser resolution = faster attribution, may miss narrow lag peaks.
+lag_resolution_ms = 10.0
+
+# Minimum Pearson r for a candidate attribution to be considered.
+# Below this threshold the correlation is too weak to be meaningful.
+min_correlation = 0.35
+
+# Retrospective window for cross-correlation (seconds).
+# How far back into time-series history the scorer looks when a degradation fires.
+attribution_window_s = 2.0
+
+# IPC below this level is treated as MPI barrier wait (not interference).
+# Barrier-waiting processes have near-zero IPC; attributing this to a tenant
+# would be a false positive.
+mpi_barrier_ipc_floor = 0.10
+
+# Minimum aggressor resource utilization fraction to be considered causal.
+# An aggressor consuming < 15% of a resource is unlikely to cause significant degradation.
+min_aggressor_utilization = 0.15
+
+# Attribution confidence threshold for actionable records.
+# Records below this confidence are filtered out before enforcement.
+confidence_threshold = 0.70
+
+# Unix socket path where the attribution engine emits AttributionRecords.
+attribution_socket = "/tmp/lance_engine.sock"
+
+
+# ── Enforcement loop (phase4/enforcement_loop.py) ───────────────────────────
+
+[enforcement]
+
+# Master enable/disable switch for enforcement actions.
+# Set to false to run attribution-only (observe but don't act).
+enabled = true
+
+# Dead-band: ignore degradation below this fraction (avoid noisy enforcement).
+dead_band_ipc_fraction = 0.05
+
+# Dead-band: ignore attributions below this confidence.
+dead_band_confidence = 0.70
+
+# MBA bandwidth floor: never throttle an aggressor below this % of peak bandwidth.
+# 10 is the hardware minimum on Intel platforms.
+mba_min_throttle_pct = 10
+
+# MBA bandwidth ceiling: never set aggressor above this (leaves headroom).
+mba_max_throttle_pct = 90
+
+# CAT minimum LLC ways: always leave aggressor at least this many ways.
+cat_min_ways = 2
+
+# PI controller gains for enforcement magnitude.
+# Kp: proportional gain — larger = faster response, more oscillation risk.
+# Ki: integral gain — larger = faster wind-up, more overshoot risk.
+pi_kp = 0.4
+pi_ki = 0.05
+
+# Enforcement loop tick rate (milliseconds).
+control_interval_ms = 50.0
+
+# Automatically revert enforcement after this many seconds,
+# even if victim IPC has not recovered. Prevents permanent throttling.
+revert_after_s = 30.0
+
+# Filesystem paths for enforcement interfaces.
+resctrl_mount = "/sys/fs/resctrl"
+cpuset_mount  = "/sys/fs/cgroup"
+
+
+# ── Multi-node aggregator (phase3/aggregator.py) ────────────────────────────
+
+[aggregator]
+
+# Kafka broker(s) for multi-node telemetry transport.
+# Single broker for testbed; use comma-separated list for production.
+kafka_brokers = "localhost:9092"
+
+# Kafka topic names.
+kafka_topic_samples      = "hpc.counter.samples"
+kafka_topic_attributions = "hpc.attributions"
+kafka_consumer_group     = "lance_aggregator"
+
+# Maximum inter-node clock skew to tolerate when aligning windows (microseconds).
+# Requires PTP synchronization to achieve < 500 µs.
+# With NTP only (~ 1 ms jitter), increase to 2000.
+time_sync_tolerance_us = 500
+
+# Window size for joining fabric (HCA — Host Channel Adapter / InfiniBand NIC) and compute-side events (milliseconds).
+join_window_ms = 100
+
+# TimescaleDB / ClickHouse URL for storing attribution records.
+# Leave empty to disable persistent storage.
+db_url = "clickhouse://localhost:9000/lance"
